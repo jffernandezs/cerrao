@@ -1,11 +1,9 @@
 /* =========================================================
    Cerrao · Sistema de cotizaciones
-   App web estática. Los datos se guardan en localStorage.
+   App web estática + Supabase (login y base de datos en la nube).
    ========================================================= */
 (() => {
   'use strict';
-
-  const STORAGE_KEY = 'cerrao_db_v1';
 
   const ESTADOS = {
     borrador:  { label: 'Borrador',  color: '#64748b' },
@@ -47,67 +45,159 @@
   const addDays = (iso, days) => { const d = new Date(iso + 'T12:00:00'); d.setDate(d.getDate() + Number(days || 0)); return d.toISOString().slice(0, 10); };
   const fmtDate = (iso) => { if (!iso) return '—'; const [y, m, d] = iso.slice(0, 10).split('-'); return `${d}/${m}/${y}`; };
   const nf = new Intl.NumberFormat('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const money = (n, sym) => `${sym ?? db.config.moneda} ${nf.format(n || 0)}`;
+  const fmtMoney = (n, sym) => `${sym ?? (usuario ? miCfg().moneda : DEFAULT_CONFIG.moneda)} ${nf.format(n || 0)}`;
+  const money = fmtMoney;
 
-  /* ---------------- Base de datos ---------------- */
-  let db = load();
-
-  function load() {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const data = JSON.parse(raw);
-        return {
-          config: { ...DEFAULT_CONFIG, ...(data.config || {}) },
-          usuarios: data.usuarios || [],
-          clientes: data.clientes || [],
-          productos: data.productos || [],
-          cotizaciones: data.cotizaciones || [],
+  /** Lee una imagen y la redimensiona (máx. 400 px) para no llenar el almacenamiento. */
+  function leerImagen(file, max = 400) {
+    return new Promise((resolve, reject) => {
+      if (!file || !file.type.startsWith('image/')) { reject(new Error('El archivo no es una imagen')); return; }
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('No se pudo leer la imagen'));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error('No se pudo leer la imagen'));
+        img.onload = () => {
+          const k = Math.min(1, max / Math.max(img.width, img.height));
+          const cv = document.createElement('canvas');
+          cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k);
+          cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+          resolve(cv.toDataURL('image/png'));
         };
-      }
-    } catch (e) { console.warn('No se pudo leer la base de datos', e); }
-    return seed();
-  }
-
-  function save() {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); }
-    catch (e) { toast('No se pudo guardar (¿almacenamiento lleno? prueba con un logo más liviano)'); }
-  }
-
-  function seed() {
-    const c1 = { id: uid(), nombre: 'Constructora Andina S.A.C.', documento: '20512345678', contacto: 'María Torres', email: 'compras@andina.pe', telefono: '987 654 321', direccion: 'Av. Javier Prado 1234, Lima' };
-    const c2 = { id: uid(), nombre: 'Colegio San Martín', documento: '20600011122', contacto: 'Luis Ramírez', email: 'administracion@sanmartin.edu.pe', telefono: '01 456 7890', direccion: 'Jr. Los Olivos 456, Lima' };
-    const productos = [
-      { id: uid(), codigo: 'SRV-001', nombre: 'Instalación de red estructurada', descripcion: 'Punto de red Cat6 certificado', unidad: 'PTO', precio: 120 },
-      { id: uid(), codigo: 'EQP-010', nombre: 'Laptop Core i5 16GB 512GB SSD', descripcion: '', unidad: 'UND', precio: 3200 },
-      { id: uid(), codigo: 'SRV-002', nombre: 'Soporte técnico mensual', descripcion: 'Hasta 20 horas', unidad: 'MES', precio: 850 },
-      { id: uid(), codigo: 'EQP-021', nombre: 'Switch 24 puertos gigabit', descripcion: '', unidad: 'UND', precio: 690 },
-    ];
-    const hoy = todayISO();
-    const base = { config: { ...DEFAULT_CONFIG, siguiente: 3 }, usuarios: [], clientes: [c1, c2], productos, cotizaciones: [] };
-    const mk = (n, cli, estado, items, fecha) => ({
-      id: uid(), numero: `COT-${String(n).padStart(5, '0')}`, clienteId: cli.id, fecha, validez: addDays(fecha, 15),
-      estado, items, descuentoGlobal: 0, aplicaImpuesto: true, notas: '', condiciones: DEFAULT_CONFIG.condiciones,
-      referencia: '', historial: [{ fecha: new Date().toISOString(), estado }], creado: new Date().toISOString(), actualizado: new Date().toISOString(),
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
     });
-    base.cotizaciones.push(mk(1, c1, 'aceptada', [
-      { id: uid(), productoId: productos[0].id, descripcion: productos[0].nombre, unidad: 'PTO', cantidad: 24, precio: 120, descuento: 0 },
-      { id: uid(), productoId: productos[3].id, descripcion: productos[3].nombre, unidad: 'UND', cantidad: 1, precio: 690, descuento: 0 },
-    ], addDays(hoy, -10)));
-    base.cotizaciones.push(mk(2, c2, 'enviada', [
-      { id: uid(), productoId: productos[1].id, descripcion: productos[1].nombre, unidad: 'UND', cantidad: 5, precio: 3200, descuento: 5 },
-      { id: uid(), productoId: productos[2].id, descripcion: productos[2].nombre, unidad: 'MES', cantidad: 3, precio: 850, descuento: 0 },
-    ], addDays(hoy, -2)));
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(base));
-    return base;
+  }
+
+  /* ---------------- Base de datos en la nube (Supabase) ----------------
+     Los datos se cargan en memoria al iniciar sesión (Supabase sólo devuelve lo que
+     el usuario puede ver, por las reglas RLS) y save() sincroniza los cambios. */
+  const NUBE = window.CERRAO_SUPABASE || {};
+  const nubeConfigurada = !!(NUBE.url && NUBE.anonKey && window.supabase);
+  const sb = nubeConfigurada ? window.supabase.createClient(NUBE.url, NUBE.anonKey) : null;
+  const TABLAS = ['clientes', 'productos', 'cotizaciones'];
+
+  let db = { config: { ...DEFAULT_CONFIG }, usuarios: [], clientes: [], productos: [], cotizaciones: [] };
+  // Última versión guardada de cada registro, para enviar sólo lo que cambió
+  const espejo = { usuarios: new Map(), clientes: new Map(), productos: new Map(), cotizaciones: new Map() };
+
+  const perfilAUsuario = (r) => ({ ...(r.data || {}), id: r.id, email: r.email, rol: r.rol, activo: r.activo, nombre: r.data?.nombre || r.email });
+  const usuarioAPerfil = (u) => {
+    const { id, email, rol, activo, ...data } = u;
+    return { rol, activo, data };
+  };
+
+  async function traerTodo(tabla, columnas) {
+    const filas = []; const paso = 1000;
+    for (let desde = 0; ; desde += paso) {
+      const { data, error } = await sb.from(tabla).select(columnas).range(desde, desde + paso - 1);
+      if (error) throw error;
+      filas.push(...data);
+      if (data.length < paso) return filas;
+    }
+  }
+
+  async function cargarDatos() {
+    const [perfiles, ...resto] = await Promise.all([
+      traerTodo('perfiles', 'id, email, rol, activo, data'),
+      ...TABLAS.map((t) => traerTodo(t, 'id, owner_id, data')),
+    ]);
+    db.usuarios = perfiles.map(perfilAUsuario);
+    TABLAS.forEach((t, i) => { db[t] = resto[i].map((r) => ({ ...r.data, id: r.id, ownerId: r.owner_id })); });
+    // Valores base para usuarios nuevos: la configuración del primer administrador
+    const admin = db.usuarios.find((u) => u.rol === 'admin' && u.config);
+    db.config = { ...DEFAULT_CONFIG, ...(admin?.config || {}) };
+    tomarEspejo();
+  }
+
+  function tomarEspejo() {
+    ['usuarios', ...TABLAS].forEach((t) => { espejo[t] = new Map(db[t].map((x) => [x.id, JSON.stringify(x)])); });
+  }
+
+  let pendientes = 0;
+  let cola = Promise.resolve();
+  /** Guarda en Supabase todo lo que cambió desde la última sincronización. */
+  function save() {
+    pendientes++;
+    cola = cola.then(sincronizar).catch((e) => {
+      console.error(e);
+      toast(`No se pudo guardar en la nube: ${e.message || e}. Revisa tu conexión.`);
+    }).finally(() => { pendientes--; });
+    return cola;
+  }
+
+  async function sincronizar() {
+    if (!sb || !usuario) return;
+    for (const t of TABLAS) {
+      const actuales = new Map(db[t].map((x) => [x.id, x]));
+      const cambios = [];
+      for (const [id, x] of actuales) {
+        const json = JSON.stringify(x);
+        if (espejo[t].get(id) !== json) cambios.push({ fila: { id, owner_id: x.ownerId, data: x }, json });
+      }
+      const borrados = [...espejo[t].keys()].filter((id) => !actuales.has(id));
+      if (cambios.length) {
+        const { error } = await sb.from(t).upsert(cambios.map((c) => c.fila));
+        if (error) throw error;
+        cambios.forEach((c) => espejo[t].set(c.fila.id, c.json));
+      }
+      if (borrados.length) {
+        const { error } = await sb.from(t).delete().in('id', borrados);
+        if (error) throw error;
+        borrados.forEach((id) => espejo[t].delete(id));
+      }
+    }
+    for (const u of db.usuarios) {
+      const json = JSON.stringify(u);
+      if (espejo.usuarios.get(u.id) === json) continue;
+      const { error } = await sb.from('perfiles').update(usuarioAPerfil(u)).eq('id', u.id);
+      if (error) throw error;
+      espejo.usuarios.set(u.id, json);
+    }
+  }
+
+  /** Normaliza un respaldo antiguo (versión sin servidor) antes de importarlo. */
+  function normalizarRespaldo(data) {
+    const r = {
+      usuarios: data.usuarios || [],
+      clientes: (data.clientes || []).map((c) => ({ ...c })),
+      productos: (data.productos || []).map((p) => ({ ...p })),
+      cotizaciones: (data.cotizaciones || []).map((q) => ({ ...q })),
+      config: data.config || {},
+    };
+    const SIN = '_sin_usuario';
+    r.clientes.forEach((c) => { c.ownerId = c.ownerId || c.creadoPor || r.cotizaciones.find((q) => q.clienteId === c.id)?.ownerId || SIN; delete c.creadoPor; });
+    r.productos.forEach((p) => { p.ownerId = p.ownerId || SIN; });
+    r.cotizaciones.forEach((q) => { q.ownerId = q.ownerId || SIN; });
+    const ids = new Set([...r.clientes, ...r.productos, ...r.cotizaciones].map((x) => x.ownerId));
+    const viejos = r.usuarios.filter((u) => ids.has(u.id)).map((u) => ({ id: u.id, nombre: u.nombre, config: u.config || (u.rol === 'admin' ? r.config : null) }));
+    if (ids.has(SIN)) viejos.push({ id: SIN, nombre: 'Datos sin usuario (versión anterior)', config: r.config });
+    return { r, viejos };
   }
 
   const getCliente = (id) => db.clientes.find((c) => c.id === id);
+
+  /* ---------------- Empresa de cada usuario ---------------- */
+  // Cada usuario tiene su propia configuración (empresa, logo, moneda, impuesto, numeración, textos).
+  // db.config sólo guarda los valores por defecto para los usuarios nuevos.
+  const CAMPOS_EMPRESA = ['empresa', 'ruc', 'direccion', 'telefono', 'email', 'web', 'logo'];
+  function nuevaConfig(nombreEmpresa) {
+    const base = { ...DEFAULT_CONFIG, ...db.config, siguiente: 1, firmante: '' };
+    CAMPOS_EMPRESA.forEach((k) => { base[k] = ''; });
+    base.empresa = nombreEmpresa || '';
+    return base;
+  }
+  function cfgDe(ownerId) {
+    const u = getUsuario(ownerId);
+    return u?.config ? { ...DEFAULT_CONFIG, ...u.config } : { ...DEFAULT_CONFIG, ...db.config };
+  }
+  const miCfg = () => cfgDe(usuario?.id);
+
   /** Devuelve la cotización sólo si el usuario actual puede verla. */
   const getCot = (id) => visibles(db.cotizaciones).find((c) => c.id === id);
 
   /* ---------------- Sesión y usuarios ---------------- */
-  const SESSION_KEY = 'cerrao_sesion';
   let usuario = null;
   const esAdmin = () => usuario?.rol === 'admin';
   /** Admin ve todo; un vendedor sólo lo que creó. */
@@ -116,36 +206,31 @@
   const nombreUsuario = (id) => getUsuario(id)?.nombre || '—';
   const iniciales = (n) => String(n || '?').trim().split(/\s+/).slice(0, 2).map((p) => p[0]).join('').toUpperCase();
 
-  async function hashPass(pass, salt) {
-    if (!window.crypto?.subtle) throw new Error('Este navegador no permite cifrar contraseñas. Abre Cerrao con Chrome, Edge o Firefox actualizados.');
-    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${salt}:${pass}`));
-    return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
-  }
-  async function crearCredenciales(pass) {
-    const salt = uid() + uid();
-    return { salt, hash: await hashPass(pass, salt) };
-  }
-  async function verificarPass(u, pass) { return (await hashPass(pass, u.salt)) === u.hash; }
-
-  function iniciarSesion(u) {
+  /** Abre la sesión en la app con el perfil del usuario autenticado en Supabase. */
+  async function entrar(authUser) {
+    await cargarDatos();
+    const u = getUsuario(authUser.id);
+    if (!u) throw new Error('Tu usuario no tiene perfil. Consulta con el administrador.');
+    if (!u.activo) {
+      await sb.auth.signOut();
+      throw new Error('Tu usuario está pendiente de activación o desactivado. Consulta con el administrador.');
+    }
     usuario = u;
-    try { sessionStorage.setItem(SESSION_KEY, u.id); } catch { /* sin sesión persistente */ }
     u.ultimoAcceso = new Date().toISOString(); save();
   }
-  function restaurarSesion() {
-    let id = null;
-    try { id = sessionStorage.getItem(SESSION_KEY); } catch { /* noop */ }
-    const u = db.usuarios.find((x) => x.id === id && x.activo !== false);
-    usuario = u || null;
-  }
-  function cerrarSesion() {
+
+  async function cerrarSesion() {
     if (editorSucio() && !confirmar('Tienes cambios sin guardar. ¿Cerrar sesión de todas formas?')) return;
     editorSucio = () => false;
+    await cola; // terminar de guardar lo pendiente
+    await sb.auth.signOut();
     usuario = null;
-    try { sessionStorage.removeItem(SESSION_KEY); } catch { /* noop */ }
+    db = { config: { ...DEFAULT_CONFIG }, usuarios: [], clientes: [], productos: [], cotizaciones: [] };
+    tomarEspejo();
     history.replaceState(null, '', '#/'); hashActual = '#/';
     router();
   }
+
   function pintarUsuarioUI() {
     document.body.classList.toggle('is-admin', esAdmin());
     $('#userAvatar').textContent = iniciales(usuario.nombre);
@@ -161,7 +246,7 @@
 
   /** Cálculo de totales de una cotización. */
   function calcular(cot) {
-    const cfg = db.config;
+    const cfg = cfgDe(cot.ownerId);
     const pct = num(cot.impuestoPct ?? cfg.impuestoPct) / 100;
     const incluye = cot.preciosIncluyenImpuesto ?? cfg.preciosIncluyenImpuesto;
     let bruto = 0;
@@ -180,8 +265,11 @@
     return { lineas, bruto, descuento, subtotal, impuesto, total, pct: pct * 100 };
   }
 
-  function siguienteNumero() {
-    const cfg = db.config;
+  /** Cada usuario lleva su propia numeración (prefijo y correlativo de su empresa). */
+  function siguienteNumero(ownerId = usuario.id) {
+    const u = getUsuario(ownerId);
+    if (u && !u.config) u.config = nuevaConfig(u.nombre);
+    const cfg = u ? u.config : db.config; // se modifica la configuración real del dueño
     const n = Number(cfg.siguiente) || 1;
     cfg.siguiente = n + 1;
     return `${cfg.prefijo || 'COT'}-${String(n).padStart(5, '0')}`;
@@ -248,15 +336,19 @@
     [/^#\/ver\/([\w-]+)$/, (id) => viewDocumento(id), 'cotizaciones'],
     [/^#\/clientes$/, viewClientes, 'clientes'],
     [/^#\/productos$/, viewProductos, 'productos'],
-    [/^#\/config$/, viewConfig, 'config', true],
+    [/^#\/config$/, viewConfig, 'config'],
     [/^#\/usuarios$/, viewUsuarios, 'usuarios', true],
     [/^#\/cuenta$/, viewCuenta, ''],
   ];
 
+  let authListo = false;       // ya se consultó la sesión guardada en Supabase
+  let modoRecuperacion = false; // el usuario llegó desde el correo de "restablecer contraseña"
+
   function router() {
     // Control de acceso
-    if (!db.usuarios.length) { mostrarAuth(viewSetup); return; }
-    if (!usuario) restaurarSesion();
+    if (!nubeConfigurada) { mostrarAuth(viewSinConfig); return; }
+    if (!authListo) return;
+    if (modoRecuperacion) { mostrarAuth(viewNuevaClave); return; }
     if (!usuario) { mostrarAuth(viewLogin); return; }
     $('#auth').hidden = true; $('#auth').innerHTML = ''; $('.app').hidden = false;
     pintarUsuarioUI();
@@ -276,6 +368,22 @@
     location.hash = '#/';
   }
 
+  /** Mensajes de Supabase en español. */
+  function traducirError(e) {
+    const m = String(e?.message || e || '');
+    if (/invalid login credentials/i.test(m)) return 'Correo o contraseña incorrectos';
+    if (/already registered|already been registered/i.test(m)) return 'Ese correo ya está registrado';
+    if (/email not confirmed/i.test(m)) return 'Debes confirmar tu correo antes de ingresar (revisa tu bandeja de entrada)';
+    if (/password should be at least|weak password/i.test(m)) return 'La contraseña es muy débil: usa al menos 6 caracteres';
+    if (/rate limit|too many|security purposes/i.test(m)) return 'Demasiados intentos seguidos. Espera un momento y vuelve a intentar.';
+    if (/invalid email|unable to validate email/i.test(m)) return 'El correo no es válido';
+    if (/signups not allowed|signup is disabled/i.test(m)) return 'El registro de usuarios está desactivado en Supabase (Authentication → Sign In / Providers → Allow new users to sign up)';
+    if (/failed to fetch|network/i.test(m)) return 'Sin conexión con el servidor. Revisa tu internet.';
+    return m || 'Ocurrió un error inesperado';
+  }
+
+  const urlRetorno = () => location.origin + location.pathname;
+
   /* =========================================================
      LOGIN Y PRIMER ADMINISTRADOR
      ========================================================= */
@@ -284,32 +392,80 @@
     $('#auth').hidden = false;
     document.body.classList.remove('is-admin');
     fn();
+    agregarRescateLocal();
+  }
+
+  /** Si este navegador tiene datos de la versión anterior (sin servidor), ofrece descargarlos para importarlos. */
+  const CLAVE_LOCAL_ANTIGUA = 'cerrao_db_v1';
+  function agregarRescateLocal() {
+    let raw = null;
+    try { raw = window.localStorage.getItem(CLAVE_LOCAL_ANTIGUA); } catch { /* sin acceso */ }
+    const card = $('#auth .auth-card');
+    if (!raw || !card) return;
+    const p = document.createElement('p');
+    p.className = 'small muted'; p.style.cssText = 'text-align:center;margin:16px 0 0';
+    p.innerHTML = 'Este navegador tiene datos de la versión anterior de Cerrao.<br><button type="button" class="btn btn-sm" style="margin-top:8px">⭳ Descargar esos datos</button>';
+    p.querySelector('button').addEventListener('click', () => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([raw], { type: 'application/json' }));
+      a.download = `cerrao-respaldo-local-${todayISO()}.json`; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    });
+    card.appendChild(p);
   }
 
   const authBrand = `<div class="brand"><div class="brand-mark">C</div><div><div class="brand-name">Cerrao</div><div class="brand-sub">Cotizaciones</div></div></div>`;
+
+  function ocupado(form, si) {
+    const b = form.querySelector('button[type=submit], button:not([type])');
+    if (b) { b.disabled = si; b.dataset.txt = b.dataset.txt || b.textContent; b.textContent = si ? 'Un momento…' : b.dataset.txt; }
+  }
+
+  function viewSinConfig() {
+    document.title = 'Configurar Cerrao';
+    $('#auth').innerHTML = `<div class="auth-card">
+      ${authBrand}
+      <h2>Falta conectar la base de datos</h2>
+      <p class="lead">Completa la dirección y la clave pública de tu proyecto Supabase en el archivo <b>js/config.js</b> y recarga la página. Los pasos están en <b>supabase/GUIA.md</b>.</p>
+    </div>`;
+  }
 
   function viewLogin() {
     document.title = 'Iniciar sesión · Cerrao';
     $('#auth').innerHTML = `<div class="auth-card">
       ${authBrand}
-      <h2>Iniciar sesión</h2><p class="lead">Ingresa con tu usuario y contraseña</p>
+      <h2>Iniciar sesión</h2><p class="lead">Ingresa con tu correo y contraseña</p>
       <form id="frmLogin" autocomplete="on">
-        <label class="field">Usuario <input name="usuario" autocomplete="username" required autofocus></label>
+        <label class="field">Correo <input name="email" type="email" autocomplete="username" required></label>
         <label class="field">Contraseña <input name="pass" type="password" autocomplete="current-password" required></label>
-        <p class="auth-err" id="authErr"></p>
+        <p class="auth-err" id="authErr">${esc(viewLogin.mensaje || '')}</p>
         <button class="btn btn-primary btn-block">Ingresar</button>
+        <button type="button" class="btn btn-block" id="btnOlvide" style="border:0;color:var(--brand)">¿Olvidaste tu contraseña?</button>
       </form></div>`;
+    viewLogin.mensaje = '';
     $('#frmLogin input').focus();
+    // La primera vez (sin usuarios) se muestra la creación del administrador
+    sb.rpc('hay_usuarios').then(({ data, error }) => {
+      if (error) { $('#authErr').textContent = 'No se pudo conectar con la base de datos. ¿Ejecutaste supabase/schema.sql?'; return; }
+      if (data === false && !usuario) viewSetup();
+    });
     $('#frmLogin').addEventListener('submit', async (e) => {
       e.preventDefault();
       const f = Object.fromEntries(new FormData(e.target));
-      const u = db.usuarios.find((x) => x.usuario === f.usuario.trim().toLowerCase());
+      ocupado(e.target, true);
       try {
-        if (!u || !(await verificarPass(u, f.pass))) { $('#authErr').textContent = 'Usuario o contraseña incorrectos'; return; }
-      } catch (err) { $('#authErr').textContent = err.message; return; }
-      if (u.activo === false) { $('#authErr').textContent = 'Tu usuario está desactivado. Consulta con el administrador.'; return; }
-      iniciarSesion(u); hashActual = location.hash; router();
-      toast(`Hola, ${u.nombre.split(' ')[0]}`);
+        const { data, error } = await sb.auth.signInWithPassword({ email: f.email.trim(), password: f.pass });
+        if (error) throw error;
+        await entrar(data.user);
+        hashActual = location.hash; router();
+        toast(`Hola, ${usuario.nombre.split(' ')[0]}`);
+      } catch (err) { $('#authErr').textContent = traducirError(err); ocupado(e.target, false); }
+    });
+    $('#btnOlvide').addEventListener('click', async () => {
+      const email = $('#frmLogin [name=email]').value.trim();
+      if (!email) { $('#authErr').textContent = 'Escribe tu correo y vuelve a presionar “¿Olvidaste tu contraseña?”'; return; }
+      const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: urlRetorno() });
+      $('#authErr').textContent = error ? traducirError(error) : 'Si el correo está registrado, te llegará un enlace para crear una nueva contraseña.';
     });
   }
 
@@ -320,7 +476,7 @@
       <h2>Bienvenido a Cerrao</h2><p class="lead">Crea la cuenta del administrador. Podrá crear a los demás usuarios y ver todo.</p>
       <form id="frmSetup">
         <label class="field">Nombre completo <input name="nombre" required></label>
-        <label class="field">Usuario <input name="usuario" required autocomplete="username" placeholder="Ej. admin"></label>
+        <label class="field">Correo <input name="email" type="email" required autocomplete="username"></label>
         <label class="field">Contraseña <span class="hint">Mínimo 6 caracteres</span><input name="pass" type="password" minlength="6" required autocomplete="new-password"></label>
         <label class="field">Repite la contraseña <input name="pass2" type="password" minlength="6" required autocomplete="new-password"></label>
         <p class="auth-err" id="authErr"></p>
@@ -330,18 +486,51 @@
     $('#frmSetup').addEventListener('submit', async (e) => {
       e.preventDefault();
       const f = Object.fromEntries(new FormData(e.target));
-      const login = f.usuario.trim().toLowerCase();
-      if (!/^[a-z0-9._-]{3,30}$/.test(login)) { $('#authErr').textContent = 'Usuario: 3 a 30 caracteres, sin espacios (letras, números, . _ -)'; return; }
       if (f.pass !== f.pass2) { $('#authErr').textContent = 'Las contraseñas no coinciden'; return; }
-      let cred;
-      try { cred = await crearCredenciales(f.pass); } catch (err) { $('#authErr').textContent = err.message; return; }
-      const admin = { id: uid(), nombre: f.nombre.trim(), usuario: login, cargo: 'Administrador', rol: 'admin', activo: true, creado: new Date().toISOString(), ...cred };
-      db.usuarios.push(admin);
-      // Los datos que ya existían (o los de ejemplo) pasan a ser del administrador
-      [...db.productos, ...db.cotizaciones].forEach((x) => { if (!x.ownerId) x.ownerId = admin.id; });
-      db.clientes.forEach((x) => { if (!x.creadoPor) x.creadoPor = admin.id; });
-      save(); iniciarSesion(admin); router();
-      toast('Administrador creado');
+      ocupado(e.target, true);
+      try {
+        const nombre = f.nombre.trim();
+        const { data, error } = await sb.auth.signUp({
+          email: f.email.trim(), password: f.pass,
+          options: { emailRedirectTo: urlRetorno(), data: { nombre, cargo: 'Administrador', config: { ...DEFAULT_CONFIG, empresa: '' } } },
+        });
+        if (error) throw error;
+        if (!data.session) {
+          viewLogin.mensaje = 'Cuenta creada. Confirma tu correo con el enlace que te enviamos y luego inicia sesión.';
+          viewLogin(); return;
+        }
+        await entrar(data.user);
+        hashActual = location.hash; router();
+        toast('Administrador creado. Completa los datos de tu empresa en “Mi empresa”.');
+      } catch (err) { $('#authErr').textContent = traducirError(err); ocupado(e.target, false); }
+    });
+  }
+
+  function viewNuevaClave() {
+    document.title = 'Nueva contraseña · Cerrao';
+    $('#auth').innerHTML = `<div class="auth-card">
+      ${authBrand}
+      <h2>Crea una nueva contraseña</h2><p class="lead">Escríbela dos veces para confirmarla</p>
+      <form id="frmClave">
+        <label class="field">Nueva contraseña <input name="pass" type="password" minlength="6" required autocomplete="new-password"></label>
+        <label class="field">Repite la contraseña <input name="pass2" type="password" minlength="6" required autocomplete="new-password"></label>
+        <p class="auth-err" id="authErr"></p>
+        <button class="btn btn-primary btn-block">Guardar contraseña</button>
+      </form></div>`;
+    $('#frmClave input').focus();
+    $('#frmClave').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = Object.fromEntries(new FormData(e.target));
+      if (f.pass !== f.pass2) { $('#authErr').textContent = 'Las contraseñas no coinciden'; return; }
+      ocupado(e.target, true);
+      try {
+        const { data, error } = await sb.auth.updateUser({ password: f.pass });
+        if (error) throw error;
+        modoRecuperacion = false;
+        history.replaceState(null, '', urlRetorno() + '#/'); hashActual = '#/';
+        await entrar(data.user);
+        router(); toast('Contraseña actualizada');
+      } catch (err) { $('#authErr').textContent = traducirError(err); ocupado(e.target, false); }
     });
   }
 
@@ -351,78 +540,103 @@
   function viewUsuarios() {
     setHeader('Usuarios', `<button class="btn btn-primary" id="btnNuevo">+ Nuevo usuario</button>`);
     $('#view').innerHTML = `<div class="card"><div id="lista"></div></div>
-      <p class="small muted">Los vendedores sólo ven sus propios productos y cotizaciones. Los clientes son compartidos. El administrador ve y edita todo.</p>`;
+      <p class="small muted">Cada vendedor sólo ve sus propios clientes, productos y cotizaciones, con los datos de su empresa. El administrador ve y edita todo.
+      Si alguien se registra por su cuenta queda <b>inactivo</b> hasta que lo actives.</p>`;
     const pintar = () => {
       const lista = [...db.usuarios].sort((a, b) => (a.rol === b.rol ? a.nombre.localeCompare(b.nombre) : a.rol === 'admin' ? -1 : 1));
       $('#lista').innerHTML = `<div class="table-wrap"><table>
-        <thead><tr><th>Nombre</th><th>Usuario</th><th>Rol</th><th>Estado</th><th class="num">Cotizaciones</th><th class="num">Cerrado</th><th>Último acceso</th><th></th></tr></thead>
+        <thead><tr><th>Nombre</th><th>Correo</th><th>Rol</th><th>Estado</th><th class="num">Cotizaciones</th><th class="num">Cerrado</th><th>Último acceso</th><th></th></tr></thead>
         <tbody>${lista.map((u) => {
           const cs = db.cotizaciones.filter((c) => c.ownerId === u.id);
           const cerrado = cs.filter((c) => c.estado === 'aceptada').reduce((s, c) => s + calcular(c).total, 0);
           return `<tr>
-            <td><div style="display:flex;align-items:center;gap:10px"><div class="avatar" style="background:var(--brand-soft);color:var(--brand)">${esc(iniciales(u.nombre))}</div><div><div class="strong">${esc(u.nombre)}${u.id === usuario.id ? ' <span class="small muted">(tú)</span>' : ''}</div><div class="small muted">${esc(u.cargo || '')}</div></div></div></td>
-            <td>${esc(u.usuario)}</td>
+            <td><div style="display:flex;align-items:center;gap:10px"><div class="avatar" style="background:var(--brand-soft);color:var(--brand)">${esc(iniciales(u.nombre))}</div><div><div class="strong">${esc(u.nombre)}${u.id === usuario.id ? ' <span class="small muted">(tú)</span>' : ''}</div><div class="small muted">${esc(u.cargo || '')}${u.config?.empresa ? ' · ' + esc(u.config.empresa) : ''}</div></div></div></td>
+            <td class="small">${esc(u.email)}</td>
             <td>${u.rol === 'admin' ? '<span class="badge st-enviada">Administrador</span>' : '<span class="badge st-borrador">Vendedor</span>'}</td>
-            <td>${u.activo === false ? '<span class="badge st-rechazada">Inactivo</span>' : '<span class="badge st-aceptada">Activo</span>'}</td>
-            <td class="num">${cs.length}</td><td class="num">${money(cerrado)}</td>
+            <td>${u.activo ? '<span class="badge st-aceptada">Activo</span>' : '<span class="badge st-rechazada">Inactivo</span>'}</td>
+            <td class="num">${cs.length}</td><td class="num">${fmtMoney(cerrado, cfgDe(u.id).moneda)}</td>
             <td class="small muted">${u.ultimoAcceso ? new Date(u.ultimoAcceso).toLocaleString('es-PE', { dateStyle: 'short', timeStyle: 'short' }) : 'Nunca'}</td>
             <td><div class="row-actions">
-              <button class="icon-btn" data-edit="${u.id}" title="Editar / cambiar contraseña">✎</button>
-              ${u.id !== usuario.id ? `<button class="icon-btn" data-toggle="${u.id}" title="${u.activo === false ? 'Activar' : 'Desactivar'}">${u.activo === false ? '↺' : '⊘'}</button>` : ''}
+              <button class="icon-btn" data-edit="${u.id}" title="Editar">✎</button>
+              <button class="icon-btn" data-reset="${u.id}" title="Enviar correo para restablecer contraseña">✉</button>
+              ${u.id !== usuario.id ? `<button class="icon-btn" data-toggle="${u.id}" title="${u.activo ? 'Desactivar' : 'Activar'}">${u.activo ? '⊘' : '↺'}</button>` : ''}
             </div></td></tr>`;
         }).join('')}</tbody></table></div>`;
     };
     pintar();
     $('#btnNuevo').addEventListener('click', () => formUsuario(null, pintar));
-    $('#lista').addEventListener('click', (e) => {
-      const ed = e.target.closest('[data-edit]'), tg = e.target.closest('[data-toggle]');
+    $('#lista').addEventListener('click', async (e) => {
+      const ed = e.target.closest('[data-edit]'), tg = e.target.closest('[data-toggle]'), rs = e.target.closest('[data-reset]');
       if (ed) formUsuario(getUsuario(ed.dataset.edit), pintar);
+      if (rs) {
+        const u = getUsuario(rs.dataset.reset);
+        if (!confirmar(`¿Enviar a ${u.email} un correo para que cree una nueva contraseña?`)) return;
+        const { error } = await sb.auth.resetPasswordForEmail(u.email, { redirectTo: urlRetorno() });
+        toast(error ? traducirError(error) : `Correo enviado a ${u.email}`);
+      }
       if (tg) {
         const u = getUsuario(tg.dataset.toggle);
-        const activar = u.activo === false;
-        if (!activar && u.rol === 'admin' && db.usuarios.filter((x) => x.rol === 'admin' && x.activo !== false).length <= 1) { toast('Debe quedar al menos un administrador activo'); return; }
-        if (!confirmar(`¿${activar ? 'Activar' : 'Desactivar'} a ${u.nombre}?${activar ? '' : ' No podrá iniciar sesión; sus cotizaciones se conservan.'}`)) return;
-        u.activo = activar; save(); pintar(); toast(activar ? 'Usuario activado' : 'Usuario desactivado');
+        const activar = !u.activo;
+        if (!activar && u.rol === 'admin' && db.usuarios.filter((x) => x.rol === 'admin' && x.activo).length <= 1) { toast('Debe quedar al menos un administrador activo'); return; }
+        if (!confirmar(`¿${activar ? 'Activar' : 'Desactivar'} a ${u.nombre}?${activar ? '' : ' No podrá iniciar sesión; sus datos se conservan.'}`)) return;
+        u.activo = activar;
+        if (activar && !u.config) u.config = nuevaConfig(u.nombre);
+        await save(); pintar(); toast(activar ? 'Usuario activado' : 'Usuario desactivado');
       }
     });
   }
 
   function formUsuario(u, onSaved) {
-    const d = u || { nombre: '', usuario: '', cargo: '', rol: 'vendedor' };
+    const d = u || { nombre: '', email: '', cargo: '', rol: 'vendedor' };
     const esYo = u && u.id === usuario.id;
     openModal(u ? 'Editar usuario' : 'Nuevo usuario', `
       <form id="frm" class="form-grid">
         <label class="field">Nombre completo * <input name="nombre" required value="${esc(d.nombre)}"></label>
-        <label class="field">Cargo <span class="hint">Aparece en la firma de sus cotizaciones</span><input name="cargo" value="${esc(d.cargo)}" placeholder="Ej. Ejecutivo de ventas"></label>
-        <label class="field">Usuario * <input name="usuario" required value="${esc(d.usuario)}" autocomplete="off"></label>
+        <label class="field">Cargo <span class="hint">Aparece en la firma de sus cotizaciones</span><input name="cargo" value="${esc(d.cargo || '')}" placeholder="Ej. Ejecutivo de ventas"></label>
+        <label class="field">Correo * <input name="email" type="email" required value="${esc(d.email)}" ${u ? 'disabled' : ''} autocomplete="off"></label>
         <label class="field">Rol
           <select name="rol" ${esYo ? 'disabled' : ''}>
             <option value="vendedor" ${d.rol === 'vendedor' ? 'selected' : ''}>Vendedor</option>
             <option value="admin" ${d.rol === 'admin' ? 'selected' : ''}>Administrador</option>
           </select></label>
-        <label class="field">${u ? 'Nueva contraseña <span class="hint">Déjala vacía para no cambiarla</span>' : 'Contraseña * <span class="hint">Mínimo 6</span>'}
-          <input name="pass" type="password" minlength="6" ${u ? '' : 'required'} autocomplete="new-password"></label>
-        <label class="field">Repite la contraseña <input name="pass2" type="password" minlength="6" autocomplete="new-password"></label>
+        ${u ? `<p class="hint full" style="margin:0">Para cambiar su contraseña usa el botón ✉ de la lista: le llegará un correo para crear una nueva.</p>` : `
+        <label class="field">Contraseña inicial * <span class="hint">Mínimo 6. Compártela con el usuario.</span><input name="pass" type="password" minlength="6" required autocomplete="new-password"></label>
+        <label class="field">Repite la contraseña <input name="pass2" type="password" minlength="6" required autocomplete="new-password"></label>`}
         <p class="auth-err full" id="frmErr" style="text-align:left"></p>
         <div class="form-actions full"><button type="button" class="btn" data-close>Cancelar</button><button class="btn btn-primary">Guardar</button></div>
       </form>`, (root) => {
       $('#frm', root).addEventListener('submit', async (e) => {
         e.preventDefault();
         const f = Object.fromEntries(new FormData(e.target));
-        const err = (m) => { $('#frmErr').textContent = m; };
-        const login = f.usuario.trim().toLowerCase();
-        if (!/^[a-z0-9._-]{3,30}$/.test(login)) return err('Usuario: 3 a 30 caracteres, sin espacios (letras, números, . _ -)');
-        if (db.usuarios.some((x) => x.usuario === login && x.id !== u?.id)) return err('Ese usuario ya existe');
-        if (f.pass || f.pass2) { if (f.pass !== f.pass2) return err('Las contraseñas no coinciden'); }
+        const err = (m) => { $('#frmErr').textContent = m; ocupado(e.target, false); };
         const rol = esYo ? u.rol : f.rol;
-        if (u && u.rol === 'admin' && rol !== 'admin' && db.usuarios.filter((x) => x.rol === 'admin' && x.activo !== false).length <= 1) return err('Debe quedar al menos un administrador');
-        const datos = { nombre: f.nombre.trim(), cargo: f.cargo.trim(), usuario: login, rol };
-        try { if (f.pass) Object.assign(datos, await crearCredenciales(f.pass)); } catch (ex) { return err(ex.message); }
-        if (u) Object.assign(u, datos);
-        else db.usuarios.push({ id: uid(), activo: true, creado: new Date().toISOString(), ...datos });
-        save(); closeModal(); toast('Usuario guardado');
-        if (esYo) pintarUsuarioUI();
-        onSaved && onSaved();
+        if (u && u.rol === 'admin' && rol !== 'admin' && db.usuarios.filter((x) => x.rol === 'admin' && x.activo).length <= 1) return err('Debe quedar al menos un administrador');
+        ocupado(e.target, true);
+        if (u) {
+          Object.assign(u, { nombre: f.nombre.trim(), cargo: f.cargo.trim(), rol });
+          await save(); closeModal(); toast('Usuario guardado');
+          if (esYo) pintarUsuarioUI();
+          onSaved && onSaved(); return;
+        }
+        if (f.pass !== f.pass2) return err('Las contraseñas no coinciden');
+        try {
+          // Cliente temporal: registra al nuevo usuario sin cerrar la sesión del admin
+          const alta = window.supabase.createClient(NUBE.url, NUBE.anonKey, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: 'cerrao-alta' } });
+          const nombre = f.nombre.trim();
+          const { data, error } = await alta.auth.signUp({
+            email: f.email.trim(), password: f.pass,
+            options: { emailRedirectTo: urlRetorno(), data: { nombre, cargo: f.cargo.trim(), config: nuevaConfig(nombre) } },
+          });
+          if (error) throw error;
+          if (!data.user || (Array.isArray(data.user.identities) && data.user.identities.length === 0)) throw new Error('already registered');
+          const { error: e2 } = await sb.from('perfiles').update({ rol, activo: true }).eq('id', data.user.id);
+          if (e2) throw e2;
+          if (data.session) await alta.auth.signOut();
+          await cola; await cargarDatos(); usuario = getUsuario(usuario.id);
+          closeModal();
+          toast(data.session ? 'Usuario creado' : 'Usuario creado. Debe confirmar su correo antes de ingresar.');
+          onSaved && onSaved();
+        } catch (ex) { err(traducirError(ex)); }
       });
     });
   }
@@ -438,7 +652,7 @@
         <form id="frmDatos" class="form-grid">
           <label class="field">Nombre completo <input name="nombre" required value="${esc(usuario.nombre)}"></label>
           <label class="field">Cargo <input name="cargo" value="${esc(usuario.cargo || '')}"></label>
-          <label class="field">Usuario <input value="${esc(usuario.usuario)}" disabled></label>
+          <label class="field">Correo <input value="${esc(usuario.email)}" disabled></label>
           <label class="field">Rol <input value="${esAdmin() ? 'Administrador' : 'Vendedor'}" disabled></label>
           <div class="form-actions full"><button class="btn btn-primary">Guardar datos</button></div>
         </form>
@@ -452,7 +666,8 @@
           <p class="auth-err" id="passErr" style="text-align:left"></p>
           <div class="form-actions" style="margin-top:0"><button class="btn btn-primary">Cambiar contraseña</button></div>
         </form>
-      </div></div>`;
+      </div></div>
+      <p class="small muted">Los datos de tu empresa, tu logo, moneda e impuesto se configuran en <a href="#/config">Mi empresa</a>.</p>`;
     $('#frmDatos').addEventListener('submit', (e) => {
       e.preventDefault();
       const f = Object.fromEntries(new FormData(e.target));
@@ -462,12 +677,16 @@
     $('#frmPass').addEventListener('submit', async (e) => {
       e.preventDefault();
       const f = Object.fromEntries(new FormData(e.target));
+      if (f.pass !== f.pass2) { $('#passErr').textContent = 'Las contraseñas nuevas no coinciden'; return; }
+      ocupado(e.target, true);
       try {
-        if (!(await verificarPass(usuario, f.actual))) { $('#passErr').textContent = 'La contraseña actual no es correcta'; return; }
-        if (f.pass !== f.pass2) { $('#passErr').textContent = 'Las contraseñas nuevas no coinciden'; return; }
-        Object.assign(usuario, await crearCredenciales(f.pass));
-      } catch (ex) { $('#passErr').textContent = ex.message; return; }
-      save(); e.target.reset(); $('#passErr').textContent = ''; toast('Contraseña actualizada');
+        const { error: e1 } = await sb.auth.signInWithPassword({ email: usuario.email, password: f.actual });
+        if (e1) throw new Error('La contraseña actual no es correcta');
+        const { error } = await sb.auth.updateUser({ password: f.pass });
+        if (error) throw error;
+        e.target.reset(); $('#passErr').textContent = ''; toast('Contraseña actualizada');
+      } catch (ex) { $('#passErr').textContent = traducirError(ex); }
+      ocupado(e.target, false);
     });
   }
 
@@ -533,9 +752,9 @@
             const suma = (arr) => arr.reduce((s, c) => s + calcular(c).total, 0);
             const ace = cs.filter((c) => c.estado === 'aceptada');
             const dec = cs.filter((c) => ['aceptada', 'rechazada', 'vencida'].includes(estadoDe(c))).length;
-            return `<tr><td class="strong">${esc(u.nombre)}${u.activo === false ? ' <span class="small muted">(inactivo)</span>' : ''}</td>
-              <td class="num">${cs.length}</td><td class="num">${money(suma(cs.filter((c) => estadoDe(c) === 'enviada')))}</td>
-              <td class="num strong">${money(suma(ace))}</td><td class="num">${dec ? Math.round((ace.length / dec) * 100) + '%' : '—'}</td></tr>`;
+            return `<tr><td class="strong">${esc(u.nombre)}${u.activo === false ? ' <span class="small muted">(inactivo)</span>' : ''}<div class="small muted" style="font-weight:400">${esc(cfgDe(u.id).empresa || '')}</div></td>
+              <td class="num">${cs.length}</td><td class="num">${fmtMoney(suma(cs.filter((c) => estadoDe(c) === 'enviada')), cfgDe(u.id).moneda)}</td>
+              <td class="num strong">${fmtMoney(suma(ace), cfgDe(u.id).moneda)}</td><td class="num">${dec ? Math.round((ace.length / dec) * 100) + '%' : '—'}</td></tr>`;
           }).join('')}</tbody></table></div>
       </div>` : ''}`;
   }
@@ -551,7 +770,7 @@
           ${esAdmin() ? `<td class="small">${esc(nombreUsuario(c.ownerId))}</td>` : ''}
           ${compacta ? '' : `<td>${fmtDate(c.fecha)}</td><td>${fmtDate(c.validez)}</td>`}
           <td>${badge(e)}</td>
-          <td class="num strong">${money(t.total)}</td>
+          <td class="num strong">${fmtMoney(t.total, cfgDe(c.ownerId).moneda)}</td>
           ${compacta ? '' : `<td><div class="row-actions">
             <a class="icon-btn" href="#/ver/${c.id}" title="Ver / imprimir">⎙</a>
             <button class="icon-btn" data-dup="${c.id}" title="Duplicar">⧉</button>
@@ -617,7 +836,8 @@
     const hoy = todayISO();
     const c = JSON.parse(JSON.stringify(o));
     Object.assign(c, {
-      id: uid(), numero: siguienteNumero(), ownerId: usuario.id, estado: 'borrador', fecha: hoy, validez: addDays(hoy, db.config.validezDias),
+      // La copia sigue siendo del mismo dueño (misma empresa, clientes y numeración)
+      id: uid(), numero: siguienteNumero(o.ownerId), ownerId: o.ownerId, estado: 'borrador', fecha: hoy, validez: addDays(hoy, cfgDe(o.ownerId).validezDias),
       historial: [{ fecha: new Date().toISOString(), estado: 'borrador', nota: `Duplicada de ${o.numero}` }],
       creado: new Date().toISOString(), actualizado: new Date().toISOString(),
     });
@@ -630,18 +850,23 @@
      EDITOR DE COTIZACIÓN
      ========================================================= */
   function viewEditor(id) {
-    const cfg = db.config;
     const existente = id ? getCot(id) : null;
     if (id && !existente) { toast('Cotización no encontrada'); location.hash = '#/cotizaciones'; return; }
+    // Al crear desde un cliente, la cotización es del dueño de ese cliente (el admin puede cotizar a nombre de un vendedor)
+    const clientePre = !existente && nuevaParaCliente ? visibles(db.clientes).find((c) => c.id === nuevaParaCliente) : null;
+    nuevaParaCliente = null;
+    const duenoId = existente?.ownerId || clientePre?.ownerId || usuario.id;
+    const cfg = cfgDe(duenoId);
+    const money = (n) => fmtMoney(n, cfg.moneda);
+    const clientesDueno = () => db.clientes.filter((c) => c.ownerId === duenoId);
+    const productosDueno = () => db.productos.filter((p) => p.ownerId === duenoId);
     const hoy = todayISO();
     // Trabajamos sobre una copia; sólo se guarda al presionar "Guardar".
     const cot = existente ? JSON.parse(JSON.stringify(existente)) : {
-      id: uid(), numero: null, ownerId: usuario.id, clienteId: '', fecha: hoy, validez: addDays(hoy, cfg.validezDias), estado: 'borrador',
+      id: uid(), numero: null, ownerId: duenoId, clienteId: clientePre?.id || '', fecha: hoy, validez: addDays(hoy, cfg.validezDias), estado: 'borrador',
       items: [], descuentoGlobal: 0, aplicaImpuesto: true, notas: '', condiciones: cfg.condiciones, referencia: '',
       historial: [], creado: null, actualizado: null,
     };
-    // Preselección de cliente al crear desde la lista de clientes
-    if (!existente && nuevaParaCliente) { cot.clienteId = nuevaParaCliente; nuevaParaCliente = null; }
     let sucio = false;
 
     setHeader(existente ? `Cotización ${cot.numero}` : 'Nueva cotización', `
@@ -649,7 +874,7 @@
       <button class="btn btn-primary" id="btnGuardar">Guardar</button>`);
 
     const opcionesClientes = () => `<option value="">— Selecciona un cliente —</option>` +
-      [...db.clientes].sort((a, b) => a.nombre.localeCompare(b.nombre)).map((c) => `<option value="${c.id}" ${c.id === cot.clienteId ? 'selected' : ''}>${esc(c.nombre)}${c.documento ? ' · ' + esc(c.documento) : ''}</option>`).join('');
+      clientesDueno().sort((a, b) => a.nombre.localeCompare(b.nombre)).map((c) => `<option value="${c.id}" ${c.id === cot.clienteId ? 'selected' : ''}>${esc(c.nombre)}${c.documento ? ' · ' + esc(c.documento) : ''}</option>`).join('');
 
     $('#view').innerHTML = `
       <div class="grid editor">
@@ -681,7 +906,7 @@
             </div>
             <div class="add-line">
               <input id="buscarProd" list="dlProductos" placeholder="Buscar producto del catálogo y presionar Enter…">
-              <datalist id="dlProductos">${misProductos().map((p) => `<option value="${esc(p.codigo ? p.codigo + ' · ' : '')}${esc(p.nombre)}"></option>`).join('')}</datalist>
+              <datalist id="dlProductos">${productosDueno().map((p) => `<option value="${esc(p.codigo ? p.codigo + ' · ' : '')}${esc(p.nombre)}"></option>`).join('')}</datalist>
               <button class="btn" id="btnAddProd" type="button">Agregar</button>
               <button class="btn" id="btnAddLinea" type="button">+ Línea libre</button>
             </div>
@@ -708,7 +933,7 @@
 
           <div class="card card-pad">
             <h3 class="section-title">Estado</h3>
-            ${esAdmin() && existente ? `<p class="small muted" style="margin:-6px 0 10px">Creada por <b>${esc(nombreUsuario(cot.ownerId))}</b></p>` : ''}
+            ${esAdmin() && duenoId !== usuario.id ? `<p class="small muted" style="margin:-6px 0 10px">De <b>${esc(nombreUsuario(cot.ownerId))}</b> · ${esc(cfg.empresa || 'sin empresa')}</p>` : ''}
             <select id="fEstado">${['borrador', 'enviada', 'aceptada', 'rechazada'].map((k) => `<option value="${k}" ${cot.estado === k ? 'selected' : ''}>${ESTADOS[k].label}</option>`).join('')}</select>
             ${estadoDe(cot) === 'vencida' ? `<p class="small" style="color:var(--st-vencida);margin:8px 0 0">⚠ La fecha de validez ya pasó.</p>` : ''}
             ${cot.historial?.length ? `<h4 class="small muted" style="margin:16px 0 8px">HISTORIAL</h4><ul class="timeline">${[...cot.historial].reverse().map((h) => `
@@ -770,8 +995,8 @@
 
     function agregarProducto() {
       const v = $('#buscarProd').value.trim().toLowerCase(); if (!v) return;
-      const p = misProductos().find((p) => `${p.codigo ? p.codigo + ' · ' : ''}${p.nombre}`.toLowerCase() === v)
-        || misProductos().find((p) => p.nombre.toLowerCase().includes(v) || (p.codigo || '').toLowerCase() === v);
+      const p = productosDueno().find((p) => `${p.codigo ? p.codigo + ' · ' : ''}${p.nombre}`.toLowerCase() === v)
+        || productosDueno().find((p) => p.nombre.toLowerCase().includes(v) || (p.codigo || '').toLowerCase() === v);
       if (!p) { toast('Producto no encontrado en el catálogo'); return; }
       const ya = cot.items.find((x) => x.productoId === p.id);
       if (ya) ya.cantidad = num(ya.cantidad) + 1;
@@ -788,7 +1013,7 @@
     });
 
     $('#fCliente').addEventListener('change', (e) => { cot.clienteId = e.target.value; marcar(); });
-    $('#btnNuevoCliente').addEventListener('click', () => formCliente(null, (c) => {
+    $('#btnNuevoCliente').addEventListener('click', () => formCliente(null, duenoId, (c) => {
       cot.clienteId = c.id; $('#fCliente').innerHTML = opcionesClientes(); marcar();
     }));
     $('#fFecha').addEventListener('change', (e) => { cot.fecha = e.target.value; cot.validez = addDays(cot.fecha, cfg.validezDias); $('#fValidez').value = cot.validez; marcar(); });
@@ -806,7 +1031,7 @@
       if (cot.items.some((i) => !String(i.descripcion).trim())) { toast('Hay ítems sin descripción'); return; }
       const ahora = new Date().toISOString();
       if (!existente) {
-        cot.numero = siguienteNumero(); cot.creado = ahora;
+        cot.numero = siguienteNumero(duenoId); cot.creado = ahora;
         cot.historial = [{ fecha: ahora, estado: cot.estado }];
         db.cotizaciones.push(cot);
       } else {
@@ -850,7 +1075,8 @@
   function viewDocumento(id) {
     const cot = getCot(id);
     if (!cot) { toast('Cotización no encontrada'); location.hash = '#/cotizaciones'; return; }
-    const cfg = db.config; const cli = getCliente(cot.clienteId) || {}; const t = calcular(cot);
+    const cfg = cfgDe(cot.ownerId); const cli = getCliente(cot.clienteId) || {}; const t = calcular(cot);
+    const money = (n) => fmtMoney(n, cfg.moneda);
     setHeader(`Cotización ${cot.numero}`, `
       <a class="btn" href="#/cotizacion/${cot.id}">✎ Editar</a>
       <button class="btn" id="btnCopiar">Copiar resumen</button>
@@ -941,35 +1167,37 @@
       <div id="lista"></div></div>`;
     const pintar = () => {
       const q = $('#q').value.trim().toLowerCase();
-      const lista = db.clientes.filter((c) => !q || [c.nombre, c.documento, c.contacto, c.email].join(' ').toLowerCase().includes(q))
+      const lista = visibles(db.clientes).filter((c) => !q || [c.nombre, c.documento, c.contacto, c.email, esAdmin() ? nombreUsuario(c.ownerId) : ''].join(' ').toLowerCase().includes(q))
         .sort((a, b) => a.nombre.localeCompare(b.nombre));
       $('#lista').innerHTML = lista.length ? `<div class="table-wrap"><table>
-        <thead><tr><th>Cliente</th><th>RUC/DNI</th><th>Contacto</th><th class="num">Cotizaciones</th><th class="num">Cerrado</th><th></th></tr></thead>
+        <thead><tr><th>Cliente</th>${esAdmin() ? '<th>Usuario</th>' : ''}<th>RUC/DNI</th><th>Contacto</th><th class="num">Cotizaciones</th><th class="num">Cerrado</th><th></th></tr></thead>
         <tbody>${lista.map((c) => {
-          const cots = visibles(db.cotizaciones).filter((x) => x.clienteId === c.id);
+          const cots = db.cotizaciones.filter((x) => x.clienteId === c.id);
           const cerrado = cots.filter((x) => x.estado === 'aceptada').reduce((s, x) => s + calcular(x).total, 0);
           return `<tr>
             <td class="strong">${esc(c.nombre)}<div class="small muted">${esc(c.direccion || '')}</div></td>
+            ${esAdmin() ? `<td class="small">${esc(nombreUsuario(c.ownerId))}</td>` : ''}
             <td>${esc(c.documento || '—')}</td>
             <td>${esc(c.contacto || '—')}<div class="small muted">${esc([c.telefono, c.email].filter(Boolean).join(' · '))}</div></td>
-            <td class="num">${cots.length}</td><td class="num">${money(cerrado)}</td>
+            <td class="num">${cots.length}</td><td class="num">${fmtMoney(cerrado, cfgDe(c.ownerId).moneda)}</td>
             <td><div class="row-actions">
               <button class="icon-btn" data-cot="${c.id}" title="Nueva cotización">＋</button>
               <button class="icon-btn" data-edit="${c.id}" title="Editar">✎</button>
-              ${esAdmin() ? `<button class="icon-btn" data-del="${c.id}" title="Eliminar">🗑</button>` : ''}
+              <button class="icon-btn" data-del="${c.id}" title="Eliminar">🗑</button>
             </div></td></tr>`;
         }).join('')}</tbody></table></div>`
         : `<div class="empty"><strong>Sin clientes</strong>Registra tu primer cliente.</div>`;
     };
     pintar();
     $('#q').addEventListener('input', pintar);
-    $('#btnNuevo').addEventListener('click', () => formCliente(null, pintar));
+    $('#btnNuevo').addEventListener('click', () => formCliente(null, usuario.id, pintar));
+    const miCliente = (id) => visibles(db.clientes).find((c) => c.id === id);
     $('#lista').addEventListener('click', (e) => {
       const ed = e.target.closest('[data-edit]'), del = e.target.closest('[data-del]'), nc = e.target.closest('[data-cot]');
-      if (ed) formCliente(getCliente(ed.dataset.edit), pintar);
+      if (ed) formCliente(miCliente(ed.dataset.edit), null, pintar);
       if (nc) { nuevaParaCliente = nc.dataset.cot; location.hash = '#/cotizacion/nueva'; }
       if (del) {
-        const c = getCliente(del.dataset.del);
+        const c = miCliente(del.dataset.del); if (!c) return;
         const usadas = db.cotizaciones.filter((x) => x.clienteId === c.id).length;
         if (usadas) { toast(`No se puede eliminar: tiene ${usadas} cotización(es)`); return; }
         if (confirmar(`¿Eliminar al cliente ${c.nombre}?`)) { db.clientes = db.clientes.filter((x) => x.id !== c.id); save(); pintar(); toast('Cliente eliminado'); }
@@ -978,7 +1206,9 @@
   }
   let nuevaParaCliente = null;
 
-  function formCliente(cli, onSaved) {
+  /** @param ownerId dueño del cliente nuevo (al editar se conserva el dueño actual) */
+  function formCliente(cli, ownerId, onSaved) {
+    const dueno = cli?.ownerId || ownerId || usuario.id;
     const c = cli || { nombre: '', documento: '', contacto: '', email: '', telefono: '', direccion: '' };
     openModal(cli ? 'Editar cliente' : 'Nuevo cliente', `
       <form id="frm" class="form-grid">
@@ -995,9 +1225,9 @@
         const data = Object.fromEntries(new FormData(e.target));
         data.nombre = data.nombre.trim(); if (!data.nombre) return;
         const doc = data.documento.trim();
-        if (doc && db.clientes.some((x) => x.documento === doc && x.id !== cli?.id)) { toast('Ya existe un cliente con ese documento'); return; }
+        if (doc && db.clientes.some((x) => x.documento === doc && x.ownerId === dueno && x.id !== cli?.id)) { toast('Ya tienes un cliente con ese documento'); return; }
         let res;
-        if (cli) { Object.assign(cli, data); res = cli; } else { res = { id: uid(), creadoPor: usuario.id, ...data }; db.clientes.push(res); }
+        if (cli) { Object.assign(cli, data); res = cli; } else { res = { id: uid(), ownerId: dueno, ...data }; db.clientes.push(res); }
         save(); closeModal(); toast('Cliente guardado'); onSaved && onSaved(res);
       });
     });
@@ -1022,7 +1252,7 @@
           <td class="strong">${esc(p.nombre)}<div class="small muted">${esc(p.descripcion || '')}</div></td>
           ${esAdmin() ? `<td class="small">${esc(nombreUsuario(p.ownerId))}</td>` : ''}
           <td>${esc(p.unidad || '')}</td>
-          <td class="num strong">${money(num(p.precio))}</td>
+          <td class="num strong">${fmtMoney(num(p.precio), cfgDe(p.ownerId).moneda)}</td>
           <td><div class="row-actions">
             <button class="icon-btn" data-edit="${p.id}" title="Editar">✎</button>
             <button class="icon-btn" data-del="${p.id}" title="Eliminar">🗑</button>
@@ -1046,6 +1276,7 @@
 
   function formProducto(prod, onSaved) {
     const p = prod || { codigo: '', nombre: '', descripcion: '', unidad: 'UND', precio: '' };
+    const pc = cfgDe(prod?.ownerId || usuario.id);
     const unidades = ['UND', 'SRV', 'HRS', 'MES', 'KG', 'M', 'M2', 'M3', 'LT', 'PZA', 'CJA', 'GLB', 'PTO'];
     openModal(prod ? 'Editar producto' : 'Nuevo producto', `
       <form id="frm" class="form-grid">
@@ -1053,8 +1284,8 @@
         <label class="field">Unidad <input name="unidad" list="dlUn" value="${esc(p.unidad)}"><datalist id="dlUn">${unidades.map((u) => `<option value="${u}">`).join('')}</datalist></label>
         <label class="field full">Nombre * <input name="nombre" required value="${esc(p.nombre)}"></label>
         <label class="field full">Descripción <textarea name="descripcion" rows="2">${esc(p.descripcion)}</textarea></label>
-        <label class="field">Precio unitario (${esc(db.config.moneda)}) * <input name="precio" type="number" step="0.01" min="0" required value="${p.precio}"></label>
-        <div class="field"><span>&nbsp;</span><span class="hint">${db.config.preciosIncluyenImpuesto ? `Precio con ${esc(db.config.impuestoNombre)} incluido` : `Precio sin ${esc(db.config.impuestoNombre)}`}</span></div>
+        <label class="field">Precio unitario (${esc(pc.moneda)}) * <input name="precio" type="number" step="0.01" min="0" required value="${p.precio}"></label>
+        <div class="field"><span>&nbsp;</span><span class="hint">${pc.preciosIncluyenImpuesto ? `Precio con ${esc(pc.impuestoNombre)} incluido` : `Precio sin ${esc(pc.impuestoNombre)}`}</span></div>
         <div class="form-actions full"><button type="button" class="btn" data-close>Cancelar</button><button class="btn btn-primary">Guardar</button></div>
       </form>`, (root) => {
       $('#frm', root).addEventListener('submit', (e) => {
@@ -1073,13 +1304,14 @@
      CONFIGURACIÓN
      ========================================================= */
   function viewConfig() {
-    const c = db.config;
-    setHeader('Configuración', `<button class="btn btn-primary" id="btnGuardarCfg">Guardar cambios</button>`);
+    const c = miCfg();
+    setHeader('Mi empresa', `<button class="btn btn-primary" id="btnGuardarCfg">Guardar cambios</button>`);
     $('#view').innerHTML = `
       <div class="grid two-col">
         <div class="stack">
           <div class="card card-pad">
-            <h3 class="section-title">Datos de la empresa</h3>
+            <h3 class="section-title">Datos de mi empresa</h3>
+            <p class="small muted" style="margin:-6px 0 14px">Aparecen en tus cotizaciones. Sólo tú${esAdmin() ? '' : ' y el administrador'} pueden verlos.</p>
             <div class="form-grid">
               <label class="field full">Razón social <input id="empresa" value="${esc(c.empresa)}"></label>
               <label class="field">RUC <input id="ruc" value="${esc(c.ruc)}"></label>
@@ -1087,7 +1319,6 @@
               <label class="field">Correo <input id="email" value="${esc(c.email)}"></label>
               <label class="field">Web <input id="web" value="${esc(c.web)}"></label>
               <label class="field full">Dirección <input id="direccion" value="${esc(c.direccion)}"></label>
-              <label class="field full">Firmante (aparece en la firma) <input id="firmante" placeholder="Ej. Juan Pérez — Gerente Comercial" value="${esc(c.firmante)}"></label>
               <div class="field full">Logo
                 <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
                   <div class="logo-preview" id="logoPrev">${c.logo ? `<img src="${c.logo}" alt="">` : 'Sin logo'}</div>
@@ -1132,36 +1363,25 @@
               <label class="field full">Validez por defecto (días) <input id="validezDias" type="number" min="1" value="${c.validezDias}"></label>
             </div>
           </div>
-          <div class="card card-pad">
-            <h3 class="section-title">Respaldo de datos</h3>
-            <p class="small muted" style="margin:0 0 12px">Los datos se guardan en este navegador. Exporta un respaldo periódicamente.</p>
+          ${esAdmin() ? `<div class="card card-pad">
+            <h3 class="section-title">Respaldo de datos <span class="hint">(todo el sistema)</span></h3>
+            <p class="small muted" style="margin:0 0 12px">Los datos están en la nube (Supabase). Puedes descargar una copia o traer los datos de la versión anterior (sin servidor).</p>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button type="button" class="btn" id="btnExport">⭳ Exportar respaldo</button>
+              <button type="button" class="btn" id="btnExport">⭳ Descargar respaldo</button>
               <label class="btn">⭱ Importar respaldo<input type="file" id="importFile" accept=".json,application/json" hidden></label>
             </div>
-            <button type="button" class="btn btn-danger btn-sm" id="btnReset" style="margin-top:12px">Borrar todos los datos</button>
-          </div>
+            <button type="button" class="btn btn-danger btn-sm" id="btnReset" style="margin-top:12px">Borrar clientes, productos y cotizaciones</button>
+          </div>` : ''}
         </div>
       </div>`;
 
     let logo = c.logo;
-    const campos = ['empresa', 'ruc', 'telefono', 'email', 'web', 'direccion', 'firmante', 'condiciones', 'piePagina', 'moneda', 'monedaNombre', 'impuestoNombre', 'prefijo'];
+    const campos = ['empresa', 'ruc', 'telefono', 'email', 'web', 'direccion', 'condiciones', 'piePagina', 'moneda', 'monedaNombre', 'impuestoNombre', 'prefijo'];
 
-    $('#logoFile').addEventListener('change', (e) => {
+    $('#logoFile').addEventListener('change', async (e) => {
       const f = e.target.files[0]; if (!f) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const img = new Image();
-        img.onload = () => {
-          const max = 400; const k = Math.min(1, max / Math.max(img.width, img.height));
-          const cv = document.createElement('canvas'); cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k);
-          cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
-          logo = cv.toDataURL('image/png');
-          $('#logoPrev').innerHTML = `<img src="${logo}" alt="">`;
-        };
-        img.src = reader.result;
-      };
-      reader.readAsDataURL(f);
+      try { logo = await leerImagen(f); $('#logoPrev').innerHTML = `<img src="${logo}" alt="">`; }
+      catch (err) { toast(err.message); e.target.value = ''; }
     });
     $('#btnQuitarLogo').addEventListener('click', () => { logo = ''; $('#logoPrev').textContent = 'Sin logo'; $('#logoFile').value = ''; });
 
@@ -1183,37 +1403,85 @@
       return v;
     }
 
-    $('#btnGuardarCfg').addEventListener('click', () => { Object.assign(db.config, valores()); save(); toast('Configuración guardada'); });
+    $('#btnGuardarCfg').addEventListener('click', () => {
+      const v = valores();
+      usuario.config = { ...(usuario.config || {}), ...v };
+      // Lo que configura el admin (moneda, impuesto, textos) sirve de base para los usuarios nuevos
+      if (esAdmin()) Object.assign(db.config, v);
+      save(); toast('Datos de tu empresa guardados');
+    });
 
+    if (!esAdmin()) return;
     $('#btnExport').addEventListener('click', () => {
-      const blob = new Blob([JSON.stringify(db, null, 2)], { type: 'application/json' });
+      const copia = { exportado: new Date().toISOString(), ...db, usuarios: db.usuarios.map(({ id, email, rol, activo, nombre, cargo, config }) => ({ id, email, rol, activo, nombre, cargo, config })) };
+      const blob = new Blob([JSON.stringify(copia, null, 2)], { type: 'application/json' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob); a.download = `cerrao-respaldo-${todayISO()}.json`; a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     });
     $('#importFile').addEventListener('change', (e) => {
-      const f = e.target.files[0]; if (!f) return;
+      const f = e.target.files[0]; e.target.value = ''; if (!f) return;
       const r = new FileReader();
       r.onload = () => {
-        try {
-          const data = JSON.parse(r.result);
-          if (!data || !Array.isArray(data.cotizaciones)) throw new Error('formato');
-          if (!confirmar('Esto reemplazará todos los datos actuales por los del respaldo. ¿Continuar?')) return;
-          const usuarios = data.usuarios?.length ? data.usuarios : db.usuarios;
-          db = { config: { ...DEFAULT_CONFIG, ...data.config }, usuarios, clientes: data.clientes || [], productos: data.productos || [], cotizaciones: data.cotizaciones };
-          // Respaldos antiguos (sin usuarios): los datos pasan al admin actual
-          [...db.productos, ...db.cotizaciones].forEach((x) => { if (!x.ownerId || !getUsuario(x.ownerId)) x.ownerId = usuario.id; });
-          save(); toast('Respaldo importado');
-          const yo = db.usuarios.find((u) => u.id === usuario.id && u.rol === 'admin' && u.activo !== false);
-          if (yo) { usuario = yo; viewConfig(); } else cerrarSesion();
-        } catch { toast('El archivo no es un respaldo válido de Cerrao'); }
+        let data;
+        try { data = JSON.parse(r.result); if (!data || !Array.isArray(data.cotizaciones)) throw new Error(); }
+        catch { toast('El archivo no es un respaldo válido de Cerrao'); return; }
+        importarRespaldo(data);
       };
       r.readAsText(f);
     });
-    $('#btnReset').addEventListener('click', () => {
-      if (!confirmar('¿Borrar TODOS los datos (usuarios, cotizaciones, clientes, productos y configuración)? No se puede deshacer. Exporta un respaldo antes.')) return;
-      db = { config: { ...DEFAULT_CONFIG }, usuarios: [], clientes: [], productos: [], cotizaciones: [] };
-      save(); toast('Datos borrados'); cerrarSesion();
+    $('#btnReset').addEventListener('click', async () => {
+      if (!confirmar('¿Borrar TODOS los clientes, productos y cotizaciones de TODOS los usuarios? No se puede deshacer. Descarga un respaldo antes.')) return;
+      if (!confirmar('Confirma otra vez: se borrará todo de la nube. ¿Continuar?')) return;
+      db.clientes = []; db.productos = []; db.cotizaciones = [];
+      await save(); toast('Datos borrados'); viewConfig();
+    });
+  }
+
+  /** Importa un respaldo: el admin elige a qué usuario de la nube pasa lo de cada usuario del respaldo. */
+  function importarRespaldo(data) {
+    const { r, viejos } = normalizarRespaldo(data);
+    if (!viejos.length) { toast('El respaldo no tiene datos para importar'); return; }
+    const activos = db.usuarios.filter((u) => u.activo);
+    const sugerido = (v) => (activos.find((u) => u.id === v.id) || activos.find((u) => u.nombre.trim().toLowerCase() === String(v.nombre || '').trim().toLowerCase()) || usuario).id;
+    openModal('Importar respaldo', `
+      <form id="frmImp">
+        <p class="small muted" style="margin-top:0">Elige a qué usuario de Cerrao pasan los datos de cada usuario del respaldo. Los registros que ya existan se actualizan; no se borra nada.</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>En el respaldo</th><th class="num">Registros</th><th>Pasar a</th></tr></thead>
+          <tbody>${viejos.map((v) => {
+            const n = [...r.clientes, ...r.productos, ...r.cotizaciones].filter((x) => x.ownerId === v.id).length;
+            return `<tr><td class="strong">${esc(v.nombre)}</td><td class="num">${n}</td>
+              <td><select name="${esc(v.id)}">${activos.map((u) => `<option value="${u.id}" ${u.id === sugerido(v) ? 'selected' : ''}>${esc(u.nombre)}</option>`).join('')}</select></td></tr>`;
+          }).join('')}</tbody></table></div>
+        <label class="check" style="margin-top:14px"><input type="checkbox" name="_cfg" checked> Copiar también los datos de empresa (razón social, logo, moneda, numeración) de cada usuario</label>
+        <div class="form-actions"><button type="button" class="btn" data-close>Cancelar</button><button class="btn btn-primary">Importar</button></div>
+      </form>`, (root) => {
+      $('#frmImp', root).addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const f = Object.fromEntries(new FormData(e.target));
+        const destino = (id) => f[id] || usuario.id;
+        if (f._cfg) {
+          viejos.forEach((v) => { if (v.config) { const u = getUsuario(destino(v.id)); u.config = { ...DEFAULT_CONFIG, ...v.config }; } });
+        }
+        const poner = (tabla, x) => { const i = db[tabla].findIndex((y) => y.id === x.id); if (i >= 0) db[tabla][i] = x; else db[tabla].push(x); };
+        r.clientes.forEach((c) => poner('clientes', { ...c, ownerId: destino(c.ownerId) }));
+        r.productos.forEach((p) => poner('productos', { ...p, ownerId: destino(p.ownerId) }));
+        r.cotizaciones.forEach((q) => {
+          const cot = { ...q, ownerId: destino(q.ownerId) };
+          // Si el cliente quedó con otro dueño, el dueño de la cotización recibe su propia copia
+          const c = getCliente(cot.clienteId);
+          if (c && c.ownerId !== cot.ownerId) {
+            let copia = db.clientes.find((x) => x.ownerId === cot.ownerId && x.copiaDe === c.id);
+            if (!copia) { copia = { ...c, id: uid(), ownerId: cot.ownerId, copiaDe: c.id }; db.clientes.push(copia); }
+            cot.clienteId = copia.id;
+          }
+          poner('cotizaciones', cot);
+        });
+        closeModal(); toast('Importando…');
+        await save();
+        toast('Respaldo importado'); viewConfig();
+      });
     });
   }
 
@@ -1226,12 +1494,42 @@
     }
     editorSucio = () => false; hashActual = location.hash; router();
   });
-  window.addEventListener('beforeunload', (e) => { if (editorSucio()) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('beforeunload', (e) => {
+    if (editorSucio() || pendientes > 0) { e.preventDefault(); e.returnValue = ''; }
+  });
 
   document.addEventListener('click', (e) => { if (e.target.closest('[data-close]') || e.target.id === 'modal') closeModal(); });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#modal').hidden) closeModal(); });
   $('#menuBtn').addEventListener('click', () => $('#sidebar').classList.toggle('open'));
   $('#btnLogout').addEventListener('click', cerrarSesion);
 
-  router();
+  // Al volver a la pestaña, traer los cambios hechos desde otros equipos
+  let ultimaRecarga = Date.now();
+  window.addEventListener('focus', async () => {
+    if (!usuario || editorSucio() || pendientes > 0 || !$('#modal').hidden || Date.now() - ultimaRecarga < 30000) return;
+    ultimaRecarga = Date.now();
+    try {
+      await cargarDatos();
+      const yo = getUsuario(usuario.id);
+      if (!yo || !yo.activo) { viewLogin.mensaje = 'Tu usuario fue desactivado.'; usuario = null; await sb.auth.signOut(); router(); return; }
+      usuario = yo; router();
+    } catch (e) { console.warn('No se pudo actualizar', e); }
+  });
+
+  async function iniciar() {
+    if (!nubeConfigurada) { router(); return; }
+    sb.auth.onAuthStateChange((evento) => {
+      if (evento === 'PASSWORD_RECOVERY') { modoRecuperacion = true; if (authListo) router(); }
+    });
+    try {
+      const { data: { session } } = await sb.auth.getSession();
+      if (session && !modoRecuperacion) await entrar(session.user);
+    } catch (e) {
+      viewLogin.mensaje = traducirError(e);
+    }
+    authListo = true; hashActual = location.hash;
+    router();
+  }
+
+  iniciar();
 })();

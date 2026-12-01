@@ -1,0 +1,15 @@
+# Respaldos exportados desde Cerrao: contienen clientes, precios y usuarios. NUNCA subirlos.
+cerrao-respaldo-*.json
+*respaldo*.json
+*.backup.json
+
+# Configuración local de Claude Code
+.claude/settings.local.json
+
+# Sistema operativo / editores
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.log
